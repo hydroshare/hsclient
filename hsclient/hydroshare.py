@@ -1093,6 +1093,38 @@ class Resource(Aggregation):
             raise FileNotFoundError(f"File not found in S3 storage: {file_path}")
         self.s3_client.rm(remote_path)
 
+    def read_file(self, path: str, object_type: Optional[str] = None, **reader_kwargs: Any) -> Any:
+        """
+        Reads a file in this resource directly into a Python object, such as a pandas DataFrame or an xarray
+        Dataset, without downloading it first.
+
+        The file format is chosen from the file extension. Supported extensions and the object each one returns
+        by default:
+
+        - ``.zarr``: ``xarray.Dataset`` (needs the ``xarray`` extra)
+        - ``.nc``: ``xarray.Dataset`` (needs the ``xarray`` extra)
+        - ``.csv``: ``pandas.DataFrame`` (needs the ``pandas`` extra)
+        - ``.parquet``: ``pandas.DataFrame`` (needs the ``pandas`` and ``pyarrow`` or ``fastparquet`` extras), or
+          ``pyarrow.Table`` with ``object_type="pyarrow"`` (needs the ``pyarrow`` extra)
+        - ``.tif``, ``.tiff``, ``.vrt``: an open ``rasterio`` dataset (needs the ``rasterio`` extra)
+
+        ``.shp`` and ``.sqlite`` files are recognized but cannot be read this way yet.
+
+        :param path: The path of the file relative to the resource's contents root, for example
+            "my_folder/my_dataset.csv". Paths returned by :meth:`Resource.s3_list_objects` can be passed directly.
+        :param object_type: The kind of object to return, for formats that support more than one: "pandas" or
+            "pyarrow" for ``.parquet``. Defaults to the format's default object when not provided.
+        :param reader_kwargs: Extra keyword arguments passed to the underlying library's reader (for example,
+            keyword arguments for ``pandas.read_csv``).
+        :return: The Python object holding the file's data (see the list above).
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the library
+            needed for the chosen object_type is not installed.
+        :raises ValueError: for an unsupported file extension, or an object_type the format does not support.
+        :raises NotImplementedError: for a recognized format that cannot be read yet (.shp, .sqlite).
+        """
+        remote_path = self._build_s3_path(path)  # raises if the S3 client is not available
+        return _read_s3_file(self.s3_client, remote_path, object_type, reader_kwargs)
+
     # access operations
 
     def set_sharing_status(self, public: bool):
@@ -1771,7 +1803,7 @@ class NotStreamableReader(StreamReader):
     ``object_types`` the format would use."""
 
     def read(self, fs, s3_path, object_type, reader_kwargs):
-        raise NotImplementedError(f"Streaming '{', '.join(self.extensions)}' files is not supported yet")
+        raise NotImplementedError(f"Reading '{', '.join(self.extensions)}' files is not supported yet")
 
 
 class GeoFeatureReader(NotStreamableReader):
@@ -1784,6 +1816,28 @@ class SqliteReader(NotStreamableReader):
     extensions = (".sqlite",)
     default_object_type = "pandas"
     object_types = ("pandas",)
+
+
+# Maps each supported file extension to the reader class that handles it.
+_FILE_READERS: Dict[str, Type[StreamReader]] = _build_stream_registry(
+    (ZarrReader, NetCDFReader, CsvReader, ParquetReader, RasterReader, GeoFeatureReader, SqliteReader)
+)
+
+
+def _read_s3_file(
+    s3_client: s3fs.S3FileSystem, s3_path: str, object_type: Optional[str], reader_kwargs: Dict[str, Any]
+) -> Any:
+    """Reads the file at the fully-qualified S3 path into a native Python object, choosing the reader from the
+    file extension. Shared by HydroShare.read_file() and Resource.read_file()."""
+    ext = splitext(s3_path.rstrip("/"))[1].lower()
+    reader_cls = _FILE_READERS.get(ext)
+    if reader_cls is None:
+        supported = ", ".join(sorted(_FILE_READERS))
+        raise ValueError(f"Unsupported file format '{ext}'. Supported formats: {supported}")
+
+    reader = reader_cls()
+    selected = reader.validate_object_type(ext, object_type)
+    return reader.read(s3_client, s3_path, selected, reader_kwargs)
 
 
 class HydroShare:
@@ -1814,11 +1868,6 @@ class HydroShare:
     # multiple of 3 (9.05 = 3 x 3 + margin), per the `requests` guidance tied to TCP's SYN retransmission
     # window, so the third connection attempt isn't cut short. The read timeout bounds the response wait.
     default_s3_credentials_timeout = (9.05, 30)
-
-    # Streaming resource data directly from S3 into native Python objects.
-    _STREAM_READERS: Dict[str, Type[StreamReader]] = _build_stream_registry(
-        (ZarrReader, NetCDFReader, CsvReader, ParquetReader, RasterReader, GeoFeatureReader, SqliteReader)
-    )
 
     def __init__(
         self,
@@ -2095,37 +2144,36 @@ class HydroShare:
         response = self._hs_session.get('/hsapi/userInfo/', status_code=200)
         return response.json()
 
-    def stream_data_object(self, s3_path: str, object_type: Optional[str] = None, **reader_kwargs: Any) -> Any:
+    def read_file(self, s3_path: str, object_type: Optional[str] = None, **reader_kwargs: Any) -> Any:
         """
-        Streams a file from S3-backed HydroShare storage directly into a native Python library
-        object, without downloading it first.
+        Reads a file in S3-backend HydroShare storage directly into a Python object, such as a pandas DataFrame or an
+        xarray Dataset, without downloading it first.
 
-        :param s3_path: The fully-qualified S3 path of the file/store, i.e.
-            "bucket/prefix/<relative>/file.ext" (build this on top of
-            :meth:`HydroShare.get_resource_path`).
-        :param object_type: Which library to load the data into, for formats that map to more than
-            one. One of "xarray", "pandas", "pyarrow", "rasterio", "fiona". Defaults to the format's
-            default object type when not provided.
-        :param reader_kwargs: Extra keyword arguments forwarded to the underlying reader (e.g.
-            keyword arguments for pandas.read_csv).
-        :return: The native object (e.g. xarray.Dataset, pandas.DataFrame, pyarrow.Table).
-        :raises Exception: if no S3 client is available (sign in with username/password), or if the
-            optional dependency for the chosen object_type is not installed.
-        :raises ValueError: for an unsupported file extension, or an invalid (extension, object_type)
-            combination.
-        :raises NotImplementedError: for a format that is registered but not yet streamable in this
-            POC iteration (.shp, .sqlite).
+        The file format is chosen from the file extension. Supported extensions and the object each one returns
+        by default:
+
+        - ``.zarr``: ``xarray.Dataset`` (needs the ``xarray`` extra)
+        - ``.nc``: ``xarray.Dataset`` (needs the ``xarray`` extra)
+        - ``.csv``: ``pandas.DataFrame`` (needs the ``pandas`` extra)
+        - ``.parquet``: ``pandas.DataFrame`` (needs the ``pandas`` and ``pyarrow`` or ``fastparquet`` extras), or
+          ``pyarrow.Table`` with ``object_type="pyarrow"`` (needs the ``pyarrow`` extra)
+        - ``.tif``, ``.tiff``, ``.vrt``: an open ``rasterio`` dataset (needs the ``rasterio`` extra)
+
+        ``.shp`` and ``.sqlite`` files are recognized but cannot be read this way yet.
+
+        :param s3_path: The full S3 path of the file, "bucket/prefix/<relative path>/file.ext". Build it on top
+            of :meth:`HydroShare.get_resource_path`.
+        :param object_type: The kind of object to return, for formats that support more than one: "pandas" or
+            "pyarrow" for ``.parquet``. Defaults to the format's default object when not provided.
+        :param reader_kwargs: Extra keyword arguments passed to the underlying library's reader (for example,
+            keyword arguments for ``pandas.read_csv``).
+        :return: The Python object holding the file's data (see the list above).
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the library
+            needed for the chosen object_type is not installed.
+        :raises ValueError: for an unsupported file extension, or an object_type the format does not support.
+        :raises NotImplementedError: for a recognized format that cannot be read yet (.shp, .sqlite).
         """
         s3_client = self.s3_client  # lazily creates the client on first use
         if s3_client is None:
             raise Exception("S3 client is not available - sign in with username/password")
-
-        ext = splitext(s3_path.rstrip("/"))[1].lower()
-        reader_cls = self._STREAM_READERS.get(ext)
-        if reader_cls is None:
-            supported = ", ".join(sorted(self._STREAM_READERS))
-            raise ValueError(f"Unsupported file format '{ext}'. Supported formats: {supported}")
-
-        reader = reader_cls()
-        selected = reader.validate_object_type(ext, object_type)
-        return reader.read(s3_client, s3_path, selected, reader_kwargs)
+        return _read_s3_file(s3_client, s3_path, object_type, reader_kwargs)
