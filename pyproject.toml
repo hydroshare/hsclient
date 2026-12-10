@@ -32,14 +32,14 @@ Homepage = "https://github.com/hydroshare/hsclient"
 
 [project.optional-dependencies]
 pandas = ["pandas"]
-xarray = ["netCDF4", "xarray", "zarr", "h5netcdf"]
+xarray = ["netCDF4", "xarray", "zarr", "h5netcdf", "h5py"]
 rasterio = ["rasterio"]
 fiona = ["fiona"]
 pyarrow = ["pyarrow"]
 fastparquet = ["fastparquet"]
-all = ["pandas", "netCDF4", "xarray", "zarr", "h5netcdf", "rasterio", "fiona", "pyarrow", "fastparquet"]
+all = ["pandas", "netCDF4", "xarray", "zarr", "h5netcdf", "h5py", "rasterio", "fiona", "pyarrow", "fastparquet"]
 dev = [
-    "pandas", "netCDF4", "xarray", "zarr", "h5netcdf", "rasterio", "fiona", "pyarrow", "fastparquet",
+    "pandas", "netCDF4", "xarray", "zarr", "h5netcdf", "h5py", "rasterio", "fiona", "pyarrow", "fastparquet",
     "pytest", "pytest-xdist", "pytest-cov",
     "isort", "black", "Pygments",
     "mkdocs", "mknotebooks", "mkdocstrings", "mkdocstrings-python",
