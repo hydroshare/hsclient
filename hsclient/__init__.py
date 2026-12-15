@@ -10,6 +10,7 @@ from hsclient.hydroshare import (
     TimeseriesAggregation,
     GeoRasterAggregation,
     GeoFeatureAggregation,
-    CSVAggregation
+    CSVAggregation,
+    S3Credentials,
 )
 from hsclient.oauth2_model import Token
