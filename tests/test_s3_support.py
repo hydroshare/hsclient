@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 import pytest
 import requests
 
-from hsclient.hydroshare import HydroShare, Resource
+from hsclient.hydroshare import HydroShare, Resource, S3Credentials, _UnexpectedStatusError
 
 
 class FakeResponse:
@@ -107,6 +107,35 @@ def test_s3_client_does_not_retry_after_permanent_failure(mock_session_init):
         ]
         assert len(s3_cred_calls) == 1
         mock_s3fs.S3FileSystem.assert_not_called()
+
+
+@pytest.mark.parametrize("status_code", [500, 502, 503, 429])
+def test_s3_client_retries_after_server_error(mock_session_init, status_code):
+    """A 5xx or 429 response is temporary - a later access retries instead of giving up."""
+    _, mock_post = mock_session_init
+    good_response = mock_post.return_value
+    error = _UnexpectedStatusError("POST", "https://example/", FakeResponse(status_code))
+    mock_post.side_effect = [error, good_response]
+
+    with patch("hsclient.hydroshare.s3fs") as mock_s3fs:
+        mock_s3fs.S3FileSystem.return_value = MagicMock()
+        hs = HydroShare(username="test_user", password="test_pass")
+        assert hs.s3_client is None
+        assert hs.s3_client is mock_s3fs.S3FileSystem.return_value
+        assert len(_s3_credential_calls(mock_post)) == 2
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404])
+def test_s3_client_does_not_retry_after_client_error(mock_session_init, status_code):
+    """A 4xx response other than 429 is a refusal - it is not retried."""
+    _, mock_post = mock_session_init
+    mock_post.side_effect = _UnexpectedStatusError("POST", "https://example/", FakeResponse(status_code))
+
+    with patch("hsclient.hydroshare.s3fs"):
+        hs = HydroShare(username="test_user", password="test_pass")
+        assert hs.s3_client is None
+        assert hs.s3_client is None
+        assert len(_s3_credential_calls(mock_post)) == 1
 
 
 def test_s3_client_is_none_without_credentials(mock_session_init):
@@ -338,3 +367,195 @@ def test_s3_file_delete_missing_file_raises(resource_with_s3):
         resource.s3_file_delete("missing.txt")
 
     mock_s3_client.rm.assert_not_called()
+
+
+S3_CREDENTIALS_PATH = "/hsapi/user/service/accounts/s3/"
+
+
+def _s3_credential_calls(mock_post):
+    return [c for c in mock_post.call_args_list if c.args and c.args[0] == S3_CREDENTIALS_PATH]
+
+
+def test_get_s3_credentials_returns_held_values(mock_session_init):
+    with patch("hsclient.hydroshare.s3fs"):
+        hs = HydroShare(username="test_user", password="test_pass")
+        creds = hs.get_s3_credentials()
+        assert isinstance(creds, S3Credentials)
+        assert creds.endpoint_url == HydroShare.default_s3_endpoint_url
+        assert creds.access_key == "AKIATEST"
+        assert creds.secret_key == "SECRETTEST"
+
+        hs_custom = HydroShare(username="test_user", password="test_pass", s3_endpoint_url="http://localhost:9002")
+        assert hs_custom.get_s3_credentials().endpoint_url == "http://localhost:9002"
+
+
+def test_get_s3_credentials_lazy_init_and_no_new_request(mock_session_init):
+    _, mock_post = mock_session_init
+    with patch("hsclient.hydroshare.s3fs") as mock_s3fs:
+        mock_s3fs.S3FileSystem.return_value = MagicMock()
+        hs = HydroShare(username="test_user", password="test_pass")
+        assert _s3_credential_calls(mock_post) == []
+
+        # first access triggers the same lazy initialization as s3_client
+        hs.get_s3_credentials()
+        assert len(_s3_credential_calls(mock_post)) == 1
+        mock_s3fs.S3FileSystem.assert_called_once()
+
+        # later accesses reuse the held values
+        hs.get_s3_credentials()
+        assert hs.s3_client is mock_s3fs.S3FileSystem.return_value
+        assert len(_s3_credential_calls(mock_post)) == 1
+
+        # s3_client first, then get_s3_credentials(): still a single credentials request
+        mock_post.reset_mock()
+        hs2 = HydroShare(username="test_user", password="test_pass")
+        assert hs2.s3_client is not None
+        assert hs2.get_s3_credentials().access_key == "AKIATEST"
+        assert len(_s3_credential_calls(mock_post)) == 1
+
+
+def test_s3_credentials_repr_masks_secret():
+    creds = S3Credentials(endpoint_url="https://s3.hydroshare.org", access_key="AKIATEST", secret_key="SECRETTEST")
+    expected = "S3Credentials(endpoint_url='https://s3.hydroshare.org', access_key='AKIATEST', secret_key='********')"
+    assert repr(creds) == expected
+    assert str(creds) == expected
+    assert f"{creds}" == expected
+    for rendered in (repr(creds), str(creds), f"{creds}", repr([creds])):
+        assert "SECRETTEST" not in rendered
+    # the real value is still available by attribute access
+    assert creds.secret_key == "SECRETTEST"
+
+
+def test_get_s3_credentials_raises_for_anonymous(mock_session_init):
+    _, mock_post = mock_session_init
+    with patch("hsclient.hydroshare.s3fs"):
+        hs = HydroShare()
+        with pytest.raises(RuntimeError, match="sign in with a username and password"):
+            hs.get_s3_credentials()
+        assert _s3_credential_calls(mock_post) == []
+
+
+def test_get_s3_credentials_raises_for_oauth2(mock_session_init):
+    _, mock_post = mock_session_init
+    with patch("hsclient.hydroshare.s3fs"):
+        hs = HydroShare(client_id="client_id", token={"access_token": "token", "token_type": "Bearer"})
+        with pytest.raises(RuntimeError, match="OAuth2 and anonymous sessions"):
+            hs.get_s3_credentials()
+        assert _s3_credential_calls(mock_post) == []
+
+
+def test_get_s3_credentials_raises_after_permanent_failure(mock_session_init):
+    _, mock_post = mock_session_init
+    mock_post.side_effect = Exception("Failed POST, status_code 403")
+    with patch("hsclient.hydroshare.s3fs"):
+        hs = HydroShare(username="test_user", password="test_pass")
+        with pytest.raises(RuntimeError, match="refused or failed"):
+            hs.get_s3_credentials()
+        with pytest.raises(RuntimeError, match="refused or failed"):
+            hs.get_s3_credentials()
+        # a permanent failure is not retried
+        assert len(_s3_credential_calls(mock_post)) == 1
+
+
+def test_get_s3_credentials_retries_after_transient_failure(mock_session_init):
+    _, mock_post = mock_session_init
+    good_response = mock_post.return_value
+    mock_post.side_effect = [requests.exceptions.ConnectionError("connection reset"), good_response]
+    with patch("hsclient.hydroshare.s3fs"):
+        hs = HydroShare(username="test_user", password="test_pass")
+        with pytest.raises(RuntimeError, match="could not reach HydroShare"):
+            hs.get_s3_credentials()
+        assert hs.get_s3_credentials().secret_key == "SECRETTEST"
+        assert len(_s3_credential_calls(mock_post)) == 2
+
+
+def test_get_s3_credentials_retries_after_server_error(mock_session_init):
+    _, mock_post = mock_session_init
+    good_response = mock_post.return_value
+    error = _UnexpectedStatusError("POST", "https://example/", FakeResponse(503))
+    mock_post.side_effect = [error, good_response]
+    with patch("hsclient.hydroshare.s3fs"):
+        hs = HydroShare(username="test_user", password="test_pass")
+        with pytest.raises(RuntimeError, match="temporarily unavailable. Try again"):
+            hs.get_s3_credentials()
+        assert hs.get_s3_credentials().secret_key == "SECRETTEST"
+        assert len(_s3_credential_calls(mock_post)) == 2
+
+
+def test_get_s3_credentials_permanent_failure_names_both_remedies(mock_session_init):
+    _, mock_post = mock_session_init
+    mock_post.side_effect = _UnexpectedStatusError("POST", "https://example/", FakeResponse(403))
+    with patch("hsclient.hydroshare.s3fs"):
+        hs = HydroShare(username="test_user", password="test_pass")
+        with pytest.raises(RuntimeError, match=r"call sign_in\(\), or create a new HydroShare client"):
+            hs.get_s3_credentials()
+
+
+@pytest.mark.parametrize("endpoint_url", [None, "", "   "])
+def test_hydroshare_rejects_missing_s3_endpoint_url(mock_session_init, endpoint_url):
+    mock_get, mock_post = mock_session_init
+    with pytest.raises(ValueError, match="s3_endpoint_url must be a non-empty URL"):
+        HydroShare(username="test_user", password="test_pass", s3_endpoint_url=endpoint_url)
+    # rejected before any network call (login validation or S3 credentials)
+    mock_get.assert_not_called()
+    mock_post.assert_not_called()
+
+
+def test_hydroshare_uses_default_s3_endpoint_url_when_omitted(mock_session_init):
+    with patch("hsclient.hydroshare.s3fs"):
+        assert HydroShare()._s3_endpoint_url == HydroShare.default_s3_endpoint_url
+
+
+def test_get_s3_credentials_returned_when_s3fs_init_fails(mock_session_init):
+    _, mock_post = mock_session_init
+    with patch("hsclient.hydroshare.s3fs") as mock_s3fs:
+        mock_s3fs.S3FileSystem.side_effect = Exception("bad config")
+        hs = HydroShare(username="test_user", password="test_pass")
+        creds = hs.get_s3_credentials()
+        assert (creds.access_key, creds.secret_key) == ("AKIATEST", "SECRETTEST")
+        assert hs.s3_client is None
+        assert len(_s3_credential_calls(mock_post)) == 1
+
+
+def test_sign_in_clears_previous_credentials(mock_session_init):
+    _, mock_post = mock_session_init
+    with patch("hsclient.hydroshare.s3fs"):
+        hs = HydroShare(username="test_user", password="test_pass")
+        assert hs.get_s3_credentials().access_key == "AKIATEST"
+
+        # sign in again; the new login's credentials request fails permanently
+        mock_post.side_effect = Exception("Failed POST, status_code 403")
+        with patch("builtins.input", return_value="other_user"), patch(
+            "hsclient.hydroshare.getpass.getpass", return_value="other_pass"
+        ):
+            hs.sign_in()
+
+        # the previous login's keys must not be returned for the new login
+        with pytest.raises(RuntimeError, match="refused or failed"):
+            hs.get_s3_credentials()
+        assert len(_s3_credential_calls(mock_post)) == 2
+
+
+def test_sign_in_uses_new_credentials(mock_session_init):
+    _, mock_post = mock_session_init
+    with patch("hsclient.hydroshare.s3fs") as mock_s3fs:
+        hs = HydroShare(username="test_user", password="test_pass")
+        assert hs.get_s3_credentials().access_key == "AKIATEST"
+
+        # sign in again as another user; HydroShare returns that user's keys
+        mock_post.return_value = FakeResponse(201, {"access_key": "AKIANEW", "secret_key": "SECRETNEW"})
+        with patch("builtins.input", return_value="other_user"), patch(
+            "hsclient.hydroshare.getpass.getpass", return_value="other_pass"
+        ):
+            hs.sign_in()
+
+        creds = hs.get_s3_credentials()
+        assert creds.access_key == "AKIANEW"
+        assert creds.secret_key == "SECRETNEW"
+        assert len(_s3_credential_calls(mock_post)) == 2
+
+        # the S3 client used for data access is rebuilt with the new login's keys
+        assert mock_s3fs.S3FileSystem.call_count == 2
+        _, kwargs = mock_s3fs.S3FileSystem.call_args
+        assert kwargs["key"] == "AKIANEW"
+        assert kwargs["secret"] == "SECRETNEW"
