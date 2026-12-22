@@ -9,6 +9,7 @@ import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
 from posixpath import basename, dirname, join as urljoin, splitext
@@ -1577,6 +1578,18 @@ class Resource(Aggregation):
         return aggregation._download(save_path=save_path, unzip_to=unzip_to)
 
 
+class _UnexpectedStatusError(Exception):
+    """Raised by HydroShareSession when a response has a status code other than the expected one. It subclasses
+    Exception, so callers that catch Exception still catch it, and it keeps the status code so callers can tell a
+    temporary server error from a refusal."""
+
+    def __init__(self, method: str, url: str, response: requests.Response):
+        super().__init__(
+            "Failed {} {}, status_code {}, message {}".format(method, url, response.status_code, response.content)
+        )
+        self.status_code = response.status_code
+
+
 class HydroShareSession:
     def __init__(
         self,
@@ -1688,9 +1701,7 @@ class HydroShareSession:
 
         response = self._session.get(url)
         if response.status_code != 200:
-            raise Exception(
-                "Failed GET {}, status_code {}, message {}".format(url, response.status_code, response.content)
-            )
+            raise _UnexpectedStatusError("GET", url, response)
         filename = path.split("/")[-1]
         # append .zip to the filename if it doesn't end with .zip
         if not filename.endswith(".zip"):
@@ -1707,36 +1718,28 @@ class HydroShareSession:
         url = encode_resource_url(self._build_url(path))
         response = self._session.post(url, params=params, data=data, **kwargs)
         if response.status_code != status_code:
-            raise Exception(
-                "Failed POST {}, status_code {}, message {}".format(url, response.status_code, response.content)
-            )
+            raise _UnexpectedStatusError("POST", url, response)
         return response
 
     def put(self, path, status_code, data=None, **kwargs):
         url = encode_resource_url(self._build_url(path))
         response = self._session.put(url, data=data, **kwargs)
         if response.status_code != status_code:
-            raise Exception(
-                "Failed PUT {}, status_code {}, message {}".format(url, response.status_code, response.content)
-            )
+            raise _UnexpectedStatusError("PUT", url, response)
         return response
 
     def get(self, path, status_code, **kwargs):
         url = encode_resource_url(self._build_url(path))
         response = self._session.get(url, **kwargs)
         if response.status_code != status_code:
-            raise Exception(
-                "Failed GET {}, status_code {}, message {}".format(url, response.status_code, response.content)
-            )
+            raise _UnexpectedStatusError("GET", url, response)
         return response
 
     def delete(self, path, status_code, **kwargs):
         url = encode_resource_url(self._build_url(path))
         response = self._session.delete(url, **kwargs)
         if response.status_code != status_code:
-            raise Exception(
-                "Failed DELETE {}, status_code {}, message {}".format(url, response.status_code, response.content)
-            )
+            raise _UnexpectedStatusError("DELETE", url, response)
         return response
 
     @staticmethod
@@ -1969,6 +1972,33 @@ def _read_s3_file(
     return reader.read(s3_client, s3_path, selected, reader_kwargs)
 
 
+@dataclass(frozen=True)
+class S3Credentials:
+    """
+    The S3 endpoint URL and credentials that a `HydroShare` client uses for direct S3 access, as returned by
+    `HydroShare.get_s3_credentials()`.
+
+    `secret_key` is a secret: do not print, log, or commit it. The `repr` and `str` of this object mask the secret
+    key, so displaying the object in a notebook or log does not reveal it. Read the real values by attribute
+    access (`creds.secret_key`).
+
+    :param endpoint_url: The S3 endpoint URL, e.g. `https://s3.hydroshare.org`
+    :param access_key: The S3 access key ID
+    :param secret_key: The S3 secret access key (a secret)
+    """
+
+    endpoint_url: str
+    access_key: str
+    secret_key: str
+
+    def __repr__(self) -> str:
+        # fixed-length mask, so the repr doesn't reveal the secret's length either
+        return (
+            f"S3Credentials(endpoint_url={self.endpoint_url!r}, access_key={self.access_key!r}, "
+            f"secret_key='********')"
+        )
+
+
 class HydroShare:
     """
     A HydroShare object for querying HydroShare's REST API.  Provide a username and password at initialization or call
@@ -1985,7 +2015,8 @@ class HydroShare:
     :param port: The port to use, defaults to `443`
     :param client_id: The client id associated with the OAuth2 token
     :param token: The OAuth2 token to use
-    :param s3_endpoint_url: The S3 endpoint URL to use for direct S3 access, defaults to `https://s3.hydroshare.org`
+    :param s3_endpoint_url: The S3 endpoint URL to use for direct S3 access, defaults to `https://s3.hydroshare.org`.
+        Raises `ValueError` if it is `None` or empty.
     """
 
     default_host = 'www.hydroshare.org'
@@ -2009,6 +2040,13 @@ class HydroShare:
         token: Union[Token, Dict[str, str]] = None,
         s3_endpoint_url: str = default_s3_endpoint_url,
     ):
+        # Without an endpoint, S3 tools (s3fs, boto3, the AWS CLI) fall back to AWS's own S3 endpoint, where
+        # HydroShare's S3 credentials don't work. Omitting the argument uses the default.
+        if not s3_endpoint_url or not s3_endpoint_url.strip():
+            raise ValueError(
+                "s3_endpoint_url must be a non-empty URL. Omit it to use the default "
+                f"({self.default_s3_endpoint_url})."
+            )
         self._s3_access_key: str = None
         self._s3_secret_key: str = None
         self._s3_client: Optional[s3fs.S3FileSystem] = None
@@ -2043,6 +2081,9 @@ class HydroShare:
         self._hs_session.set_auth((username, password))
         self.my_user_info()  # validate credentials
         self._s3_client = None
+        # drop the previous login's S3 keys so get_s3_credentials() can never return them for this login
+        self._s3_access_key = None
+        self._s3_secret_key = None
         self._s3_auth_available = True  # defer S3 client creation to first use
         self._s3_bootstrapped = False  # allow (re)bootstrap with the newly provided credentials
 
@@ -2068,6 +2109,16 @@ class HydroShare:
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
             # transient: do not mark bootstrapped, so a later s3_client access can retry
             print(f"WARNING: Could not reach HydroShare to obtain S3 credentials - {str(e)}")
+            self._s3_client = None
+            return
+        except _UnexpectedStatusError as e:
+            if e.status_code < 500 and e.status_code != 429:
+                # permanent: HydroShare refused the request; mark bootstrapped so it is not retried
+                self._s3_bootstrapped = True
+                print(f"WARNING: Failed to obtain S3 credentials from HydroShare - {str(e)}")
+            else:
+                # transient: server error or rate limit; do not mark bootstrapped, so a later access can retry
+                print(f"WARNING: HydroShare is temporarily unable to provide S3 credentials - {str(e)}")
             self._s3_client = None
             return
         except Exception as e:
@@ -2106,6 +2157,45 @@ class HydroShare:
         response_json = response.json()
         self._s3_access_key = response_json['access_key']
         self._s3_secret_key = response_json['secret_key']
+
+    def get_s3_credentials(self) -> S3Credentials:
+        """
+        Returns the S3 endpoint URL, access key, and secret key this client uses for direct S3 access, for use with
+        other S3 tools such as boto3 or the AWS CLI.
+
+        This returns the credentials the client already holds; it does not create new ones. If S3 access has not
+        been set up yet, the first call requests the credentials from HydroShare.
+
+        The returned values are secrets: do not print, log, or commit them. The returned object's `repr` and `str`
+        mask the secret key; read the real values by attribute access (`creds.secret_key`).
+
+        :return: An `S3Credentials` with `endpoint_url`, `access_key`, and `secret_key`
+        :raises RuntimeError: If S3 credentials are not available: the client is anonymous or authenticated with
+            OAuth2 (sign in with a username and password instead), HydroShare could not be reached or was
+            temporarily unavailable (try again), or HydroShare refused or failed the credentials request (call
+            `sign_in()`, or create a new `HydroShare` client with a username and password, to try again).
+        """
+        # Reading the s3_client property fetches the S3 credentials from HydroShare if they have not been fetched
+        # yet. Once they have, it makes no request.
+        self.s3_client
+        if not self._s3_access_key or not self._s3_secret_key:
+            if not self._s3_auth_available:
+                raise RuntimeError(
+                    "S3 credentials are not available: sign in with a username and password. "
+                    "OAuth2 and anonymous sessions do not receive S3 credentials."
+                )
+            if not self._s3_bootstrapped:
+                raise RuntimeError(
+                    "S3 credentials are not available: could not reach HydroShare, or HydroShare was temporarily "
+                    "unavailable. Try again."
+                )
+            raise RuntimeError(
+                "S3 credentials are not available: HydroShare refused or failed the S3 credentials request. "
+                "To try again, call sign_in(), or create a new HydroShare client with your username and password."
+            )
+        return S3Credentials(
+            endpoint_url=self._s3_endpoint_url, access_key=self._s3_access_key, secret_key=self._s3_secret_key
+        )
 
     @classmethod
     def hs_juptyerhub(cls, hs_auth_path="/home/jovyan/data/.hs_auth"):
