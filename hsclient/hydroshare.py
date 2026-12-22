@@ -13,7 +13,7 @@ from datetime import datetime
 from functools import wraps
 from posixpath import basename, dirname, join as urljoin, splitext
 from pprint import pformat
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple, Type, Union, overload
 from urllib.parse import quote, unquote, urlparse
 from uuid import uuid4
 from zipfile import ZipFile
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     import fastparquet
     import fiona
     import pandas
+    import pyarrow
     import pyarrow.parquet as pyarrow_parquet  # type: ignore[import-not-found]
     import rasterio
     import xarray
@@ -1110,6 +1111,9 @@ class Resource(Aggregation):
 
         ``.shp`` and ``.sqlite`` files are recognized but cannot be read this way yet.
 
+        If you know the file's format, the format-specific methods (``read_zarr``, ``read_netcdf``, ``read_csv``,
+        ``read_parquet`` and ``read_raster``) do the same thing with a fixed, typed return value.
+
         :param path: The path of the file relative to the resource's contents root, for example
             "my_folder/my_dataset.csv". Paths returned by :meth:`Resource.s3_list_objects` can be passed directly.
         :param object_type: The kind of object to return, for formats that support more than one: "pandas" or
@@ -1122,8 +1126,118 @@ class Resource(Aggregation):
         :raises ValueError: for an unsupported file extension, or an object_type the format does not support.
         :raises NotImplementedError: for a recognized format that cannot be read yet (.shp, .sqlite).
         """
+        return self._read(path, object_type, reader_kwargs)
+
+    def read_zarr(self, path: str, **reader_kwargs: Any) -> "xarray.Dataset":
+        """
+        Reads a Zarr store into an xarray Dataset, without downloading it first.
+
+        Reads ``.zarr`` files. Needs the ``xarray`` extra.
+
+        :param path: The path of the file relative to the resource's contents root, for example
+            "my_folder/my_dataset.zarr". Paths returned by :meth:`Resource.s3_list_objects` can be passed directly.
+        :param reader_kwargs: Extra keyword arguments passed to ``xarray.open_zarr``.
+        :return: An ``xarray.Dataset``. Data variables load lazily, when you access them.
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the ``xarray``
+            package is not installed.
+        :raises ValueError: if the file extension is not ``.zarr``.
+        """
+        return self._read(path, None, reader_kwargs, ZarrReader, "read_zarr")
+
+    def read_netcdf(self, path: str, **reader_kwargs: Any) -> "xarray.Dataset":
+        """
+        Reads a NetCDF file into an xarray Dataset, without downloading it first.
+
+        Reads ``.nc`` files. Needs the ``xarray`` extra.
+
+        :param path: The path of the file relative to the resource's contents root, for example
+            "my_folder/my_dataset.nc". Paths returned by :meth:`Resource.s3_list_objects` can be passed directly.
+        :param reader_kwargs: Extra keyword arguments passed to ``xarray.open_dataset``.
+        :return: An ``xarray.Dataset``. Call ``close()`` on it when you are done to release the file.
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the ``xarray``
+            package is not installed.
+        :raises ValueError: if the file extension is not ``.nc``.
+        """
+        return self._read(path, None, reader_kwargs, NetCDFReader, "read_netcdf")
+
+    def read_csv(self, path: str, **reader_kwargs: Any) -> "pandas.DataFrame":
+        """
+        Reads a CSV file into a pandas DataFrame, without downloading it first.
+
+        Reads ``.csv`` files. Needs the ``pandas`` extra.
+
+        :param path: The path of the file relative to the resource's contents root, for example
+            "my_folder/my_dataset.csv". Paths returned by :meth:`Resource.s3_list_objects` can be passed directly.
+        :param reader_kwargs: Extra keyword arguments passed to ``pandas.read_csv``.
+        :return: A ``pandas.DataFrame``.
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the ``pandas``
+            package is not installed.
+        :raises ValueError: if the file extension is not ``.csv``.
+        """
+        return self._read(path, None, reader_kwargs, CsvReader, "read_csv")
+
+    def read_raster(self, path: str, **reader_kwargs: Any) -> "rasterio.DatasetReader":
+        """
+        Opens a raster file as a rasterio dataset, without downloading it first.
+
+        Reads ``.tif``, ``.tiff`` and ``.vrt`` files. Needs the ``rasterio`` extra.
+
+        :param path: The path of the file relative to the resource's contents root, for example
+            "my_folder/my_raster.tif". Paths returned by :meth:`Resource.s3_list_objects` can be passed directly.
+        :param reader_kwargs: Extra keyword arguments passed to ``rasterio.open``.
+        :return: An open ``rasterio.DatasetReader``, opened for reading. Close it when you are done (or use it in
+            a ``with`` block).
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the ``rasterio``
+            package is not installed.
+        :raises ValueError: if the file extension is not ``.tif``, ``.tiff`` or ``.vrt``.
+        """
+        return self._read(path, None, reader_kwargs, RasterReader, "read_raster")
+
+    @overload
+    def read_parquet(
+        self, path: str, object_type: Literal["pandas"] = ..., **reader_kwargs: Any
+    ) -> "pandas.DataFrame": ...
+
+    @overload
+    def read_parquet(self, path: str, object_type: Literal["pyarrow"], **reader_kwargs: Any) -> "pyarrow.Table": ...
+
+    @overload
+    def read_parquet(
+        self, path: str, object_type: str, **reader_kwargs: Any
+    ) -> Union["pandas.DataFrame", "pyarrow.Table"]: ...
+
+    def read_parquet(
+        self, path: str, object_type: str = "pandas", **reader_kwargs: Any
+    ) -> Union["pandas.DataFrame", "pyarrow.Table"]:
+        """
+        Reads a Parquet file into a pandas DataFrame (the default) or a pyarrow Table, without downloading it first.
+
+        Reads ``.parquet`` files. A pandas DataFrame needs the ``pandas`` extra and the ``pyarrow`` or
+        ``fastparquet`` extra; a pyarrow Table needs the ``pyarrow`` extra.
+
+        :param path: The path of the file relative to the resource's contents root, for example
+            "my_folder/my_table.parquet". Paths returned by :meth:`Resource.s3_list_objects` can be passed directly.
+        :param object_type: "pandas" (the default) for a ``pandas.DataFrame``, or "pyarrow" for a ``pyarrow.Table``.
+        :param reader_kwargs: Extra keyword arguments passed to ``pandas.read_parquet`` or
+            ``pyarrow.parquet.read_table``.
+        :return: A ``pandas.DataFrame``, or a ``pyarrow.Table`` when object_type is "pyarrow".
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the library
+            needed for object_type is not installed.
+        :raises ValueError: if the file extension is not ``.parquet``, or object_type is not "pandas" or "pyarrow".
+        """
+        return self._read(path, object_type, reader_kwargs, ParquetReader, "read_parquet")
+
+    def _read(
+        self,
+        path: str,
+        object_type: Optional[str],
+        reader_kwargs: Dict[str, Any],
+        expected_reader: Optional[Type["StreamReader"]] = None,
+        method_name: str = "read_file",
+    ) -> Any:
+        """Shared body of read_file() and the read_*() methods: takes a path relative to the contents root."""
         remote_path = self._build_s3_path(path)  # raises if the S3 client is not available
-        return _read_s3_file(self.s3_client, remote_path, object_type, reader_kwargs)
+        return _read_s3_file(self.s3_client, remote_path, object_type, reader_kwargs, expected_reader, method_name)
 
     # access operations
 
@@ -1825,15 +1939,30 @@ _FILE_READERS: Dict[str, Type[StreamReader]] = _build_stream_registry(
 
 
 def _read_s3_file(
-    s3_client: s3fs.S3FileSystem, s3_path: str, object_type: Optional[str], reader_kwargs: Dict[str, Any]
+    s3_client: s3fs.S3FileSystem,
+    s3_path: str,
+    object_type: Optional[str],
+    reader_kwargs: Dict[str, Any],
+    expected_reader: Optional[Type[StreamReader]] = None,
+    method_name: str = "read_file",
 ) -> Any:
     """Reads the file at the fully-qualified S3 path into a native Python object, choosing the reader from the
-    file extension. Shared by HydroShare.read_file() and Resource.read_file()."""
+    file extension. Shared by read_file() and the format-specific read_*() methods of HydroShare and Resource.
+
+    A format-specific method passes the reader class it is tied to as ``expected_reader`` (and its own name as
+    ``method_name`` for the error message): the extension must then map to that reader, so the method's declared
+    return type holds."""
     ext = splitext(s3_path.rstrip("/"))[1].lower()
     reader_cls = _FILE_READERS.get(ext)
     if reader_cls is None:
         supported = ", ".join(sorted(_FILE_READERS))
         raise ValueError(f"Unsupported file format '{ext}'. Supported formats: {supported}")
+    if expected_reader is not None and reader_cls is not expected_reader:
+        expected = ", ".join(expected_reader.extensions)
+        message = f"{method_name}() reads {expected} files, but got a '{ext}' file."
+        if not issubclass(reader_cls, NotStreamableReader):  # read_file() can't read those either
+            message += " Use read_file() to choose the reader from the file extension."
+        raise ValueError(message)
 
     reader = reader_cls()
     selected = reader.validate_object_type(ext, object_type)
@@ -2161,6 +2290,9 @@ class HydroShare:
 
         ``.shp`` and ``.sqlite`` files are recognized but cannot be read this way yet.
 
+        If you know the file's format, the format-specific methods (``read_zarr``, ``read_netcdf``, ``read_csv``,
+        ``read_parquet`` and ``read_raster``) do the same thing with a fixed, typed return value.
+
         :param s3_path: The full S3 path of the file, "bucket/prefix/<relative path>/file.ext". Build it on top
             of :meth:`HydroShare.get_resource_path`.
         :param object_type: The kind of object to return, for formats that support more than one: "pandas" or
@@ -2173,7 +2305,117 @@ class HydroShare:
         :raises ValueError: for an unsupported file extension, or an object_type the format does not support.
         :raises NotImplementedError: for a recognized format that cannot be read yet (.shp, .sqlite).
         """
+        return self._read(s3_path, object_type, reader_kwargs)
+
+    def read_zarr(self, s3_path: str, **reader_kwargs: Any) -> "xarray.Dataset":
+        """
+        Reads a Zarr store into an xarray Dataset, without downloading it first.
+
+        Reads ``.zarr`` files. Needs the ``xarray`` extra.
+
+        :param s3_path: The full S3 path of the file, "bucket/prefix/<relative path>/my_dataset.zarr". Build it on top
+            of :meth:`HydroShare.get_resource_path`.
+        :param reader_kwargs: Extra keyword arguments passed to ``xarray.open_zarr``.
+        :return: An ``xarray.Dataset``. Data variables load lazily, when you access them.
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the ``xarray``
+            package is not installed.
+        :raises ValueError: if the file extension is not ``.zarr``.
+        """
+        return self._read(s3_path, None, reader_kwargs, ZarrReader, "read_zarr")
+
+    def read_netcdf(self, s3_path: str, **reader_kwargs: Any) -> "xarray.Dataset":
+        """
+        Reads a NetCDF file into an xarray Dataset, without downloading it first.
+
+        Reads ``.nc`` files. Needs the ``xarray`` extra.
+
+        :param s3_path: The full S3 path of the file, "bucket/prefix/<relative path>/my_dataset.nc". Build it on top
+            of :meth:`HydroShare.get_resource_path`.
+        :param reader_kwargs: Extra keyword arguments passed to ``xarray.open_dataset``.
+        :return: An ``xarray.Dataset``. Call ``close()`` on it when you are done to release the file.
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the ``xarray``
+            package is not installed.
+        :raises ValueError: if the file extension is not ``.nc``.
+        """
+        return self._read(s3_path, None, reader_kwargs, NetCDFReader, "read_netcdf")
+
+    def read_csv(self, s3_path: str, **reader_kwargs: Any) -> "pandas.DataFrame":
+        """
+        Reads a CSV file into a pandas DataFrame, without downloading it first.
+
+        Reads ``.csv`` files. Needs the ``pandas`` extra.
+
+        :param s3_path: The full S3 path of the file, "bucket/prefix/<relative path>/my_dataset.csv". Build it on top
+            of :meth:`HydroShare.get_resource_path`.
+        :param reader_kwargs: Extra keyword arguments passed to ``pandas.read_csv``.
+        :return: A ``pandas.DataFrame``.
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the ``pandas``
+            package is not installed.
+        :raises ValueError: if the file extension is not ``.csv``.
+        """
+        return self._read(s3_path, None, reader_kwargs, CsvReader, "read_csv")
+
+    def read_raster(self, s3_path: str, **reader_kwargs: Any) -> "rasterio.DatasetReader":
+        """
+        Opens a raster file as a rasterio dataset, without downloading it first.
+
+        Reads ``.tif``, ``.tiff`` and ``.vrt`` files. Needs the ``rasterio`` extra.
+
+        :param s3_path: The full S3 path of the file, "bucket/prefix/<relative path>/my_raster.tif". Build it on top
+            of :meth:`HydroShare.get_resource_path`.
+        :param reader_kwargs: Extra keyword arguments passed to ``rasterio.open``.
+        :return: An open ``rasterio.DatasetReader``, opened for reading. Close it when you are done (or use it in
+            a ``with`` block).
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the ``rasterio``
+            package is not installed.
+        :raises ValueError: if the file extension is not ``.tif``, ``.tiff`` or ``.vrt``.
+        """
+        return self._read(s3_path, None, reader_kwargs, RasterReader, "read_raster")
+
+    @overload
+    def read_parquet(
+        self, s3_path: str, object_type: Literal["pandas"] = ..., **reader_kwargs: Any
+    ) -> "pandas.DataFrame": ...
+
+    @overload
+    def read_parquet(self, s3_path: str, object_type: Literal["pyarrow"], **reader_kwargs: Any) -> "pyarrow.Table": ...
+
+    @overload
+    def read_parquet(
+        self, s3_path: str, object_type: str, **reader_kwargs: Any
+    ) -> Union["pandas.DataFrame", "pyarrow.Table"]: ...
+
+    def read_parquet(
+        self, s3_path: str, object_type: str = "pandas", **reader_kwargs: Any
+    ) -> Union["pandas.DataFrame", "pyarrow.Table"]:
+        """
+        Reads a Parquet file into a pandas DataFrame (the default) or a pyarrow Table, without downloading it first.
+
+        Reads ``.parquet`` files. A pandas DataFrame needs the ``pandas`` extra and the ``pyarrow`` or
+        ``fastparquet`` extra; a pyarrow Table needs the ``pyarrow`` extra.
+
+        :param s3_path: The full S3 path of the file, "bucket/prefix/<relative path>/my_table.parquet". Build it on top
+            of :meth:`HydroShare.get_resource_path`.
+        :param object_type: "pandas" (the default) for a ``pandas.DataFrame``, or "pyarrow" for a ``pyarrow.Table``.
+        :param reader_kwargs: Extra keyword arguments passed to ``pandas.read_parquet`` or
+            ``pyarrow.parquet.read_table``.
+        :return: A ``pandas.DataFrame``, or a ``pyarrow.Table`` when object_type is "pyarrow".
+        :raises Exception: if S3 access is not available (sign in with username/password), or if the library
+            needed for object_type is not installed.
+        :raises ValueError: if the file extension is not ``.parquet``, or object_type is not "pandas" or "pyarrow".
+        """
+        return self._read(s3_path, object_type, reader_kwargs, ParquetReader, "read_parquet")
+
+    def _read(
+        self,
+        s3_path: str,
+        object_type: Optional[str],
+        reader_kwargs: Dict[str, Any],
+        expected_reader: Optional[Type[StreamReader]] = None,
+        method_name: str = "read_file",
+    ) -> Any:
+        """Shared body of read_file() and the read_*() methods: takes a full S3 path."""
         s3_client = self.s3_client  # lazily creates the client on first use
         if s3_client is None:
             raise Exception("S3 client is not available - sign in with username/password")
-        return _read_s3_file(s3_client, s3_path, object_type, reader_kwargs)
+        return _read_s3_file(s3_client, s3_path, object_type, reader_kwargs, expected_reader, method_name)
